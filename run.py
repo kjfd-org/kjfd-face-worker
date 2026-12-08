@@ -34,13 +34,22 @@ def paged(path, key="rows", step=500, cap=100000):
     return out
 
 app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"]); app.prepare(ctx_id=-1, det_size=(1280, 1280))
-imgs = {}
+imgs = {}; dets = {}; TM = {"dl": 0.0, "det": 0.0, "n": 0}
 def image(item):
     if item not in imgs:
-        if len(imgs) > 40: imgs.clear()
+        if len(imgs) > 40: imgs.clear(); dets.clear()
+        t = time.time()
         try: imgs[item] = cv2.imdecode(np.frombuffer(call("GET", f"/api/face-worker/img/{item}", raw=True), np.uint8), cv2.IMREAD_COLOR)
         except Exception: imgs[item] = None
+        TM["dl"] += time.time() - t; TM["n"] += 1
     return imgs[item]
+def detect(item):
+    """faces found in the photo, cached so several review rows on one photo cost one detection"""
+    im = image(item)
+    if im is None: return []
+    if item not in dets:
+        t = time.time(); dets[item] = app.get(im); TM["det"] += time.time() - t
+    return dets[item]
 def iou(a, b):
     x1, y1, x2, y2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
     i = max(0, x2 - x1) * max(0, y2 - y1); u = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - i
@@ -53,7 +62,7 @@ def embed(row):
     if im is None or not bb or not row.get("img_w"): return None
     H, W = im.shape[:2]; sx, sy = W / float(row["img_w"]), H / float(row["img_h"])
     box = [bb[0]*sx, bb[1]*sy, bb[2]*sx, bb[3]*sy]
-    best = max(app.get(im), key=lambda f: iou(f.bbox, box), default=None)
+    best = max(detect(row["item_id"]), key=lambda f: iou(f.bbox, box), default=None)
     if best is None or iou(best.bbox, box) < 0.25: return None
     e = best.normed_embedding.astype(np.float32); return e
 
@@ -97,16 +106,22 @@ def main():
     sel = [t for t in tests if t[1] >= cfg["thr"] and t[2] >= cfg["margin"]]
     acc = (sum(t[0] for t in sel) / len(sel)) if len(sel) >= 50 else None
     # 3. review rows
-    rows = paged("/api/face-worker/work", step=100, cap=MAXROWS); out = []; stat = collections.Counter()
+    sf = os.path.join(CACHE, "seen.json"); seen = set(json.load(open(sf))) if os.path.exists(sf) else set()
+    allrows = paged("/api/face-worker/work", step=300, cap=50000)
+    rows = sorted([r for r in allrows if r["rid"] not in seen], key=lambda r: (r.get("item_id") or "", r["rid"]))[:MAXROWS]   # rows scored before (not decided) are skipped, so each run reaches new ones
+    print(f"review rows: {len(allrows)} waiting, {len(allrows) - len(rows)} skipped or beyond this run")
+    out = []; stat = collections.Counter()
     for r in rows:
         if time.time() - T0 > BUDGET * 0.45: break   # the rest of the run is for the photo scan
         e = embed(r)
-        if e is None: stat["no_face"] += 1; continue
+        if e is None: stat["no_face"] += 1; seen.add(r["rid"]); continue
         sc = rank(e, people)
         if not sc: continue
         best, margin = sc[0], sc[0][0] - (sc[1][0] if len(sc) > 1 else 0)
+        if best[0] < cfg["thr"] or margin < cfg["margin"]: seen.add(r["rid"])   # cannot pass the current score/lead: do not score it again every run
         out.append({"rid": r["rid"], "action": "yes" if best[1] == r["pid"] else "move", "to_pid": best[1], "score": round(best[0], 4), "margin": round(margin, 4)})
         stat["scored"] += 1
+    json.dump(sorted(seen), open(sf, "w"))
     res = {"applied": 0, "dry": 0, "skipped": 0}
     for i in range(0, len(out), 100):
         d = call("POST", "/api/face-worker/decide", {"rows": out[i:i+100]})
@@ -124,7 +139,7 @@ def main():
             im = image(r["item_id"]); fl = []
             if im is not None:
                 H, W = im.shape[:2]
-                found = [f for f in app.get(im) if float(f.det_score) >= 0.6 and min(f.bbox[2] - f.bbox[0], f.bbox[3] - f.bbox[1]) >= 40]
+                found = [f for f in detect(r["item_id"]) if float(f.det_score) >= 0.6 and min(f.bbox[2] - f.bbox[0], f.bbox[3] - f.bbox[1]) >= 40]
                 for i, f in enumerate(sorted(found, key=lambda f: f.bbox[0])):
                     rk = rank(f.normed_embedding.astype(np.float32), people) if people else []
                     fl.append({"idx": i, "bbox": [float(x) for x in f.bbox], "img_w": W, "img_h": H, "quality": float(f.det_score), "v": enc(f.normed_embedding),
@@ -139,7 +154,7 @@ def main():
             for mg in (0.05, 0.1):
                 sl = [t for t in tt if t[1] >= thr and t[2] >= mg]
                 tab.append("%s%d.%d/%d:%d/%d=%.3f" % (label, round(thr * 10), round(mg * 100), len(tt), len(sl), len(tt), sum(t[0] for t in sl) / len(sl)) if sl else "%s%d.%d/%d:0" % (label, round(thr * 10), round(mg * 100), len(tt)))
-    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "thr": cfg["thr"], "margin": cfg["margin"], "msg": "refs %d tests %d d%d scan %d/%d | " % (sum(len(v) for v in byp.values()), len(tests), res["dry"], sc["photos"], sc["todo"] or 0) + " ".join(tab)})
+    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "thr": cfg["thr"], "margin": cfg["margin"], "msg": "refs %d tests %d d%d scan %d/%d dl %.1fs det %.1fs/%d | " % (sum(len(v) for v in byp.values()), len(tests), res["dry"], sc["photos"], sc["todo"] or 0, TM["dl"], TM["det"], TM["n"]) + " ".join(tab)})
 
 if __name__ == "__main__":
     try: main()
