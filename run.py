@@ -129,10 +129,10 @@ def main():
     print("rows", dict(stat), "decisions", res)
     # 4. photo scan: photos with no face on file. Find faces, match each to the people, send back (the app names a face only above the score and lead,
     #    otherwise it becomes a Yes/No suggestion, or stays an unnamed box)
-    sc = {"photos": 0, "faces": 0, "todo": None}
+    sc = {"photos": 0, "faces": 0, "todo": None, "done": False}
     while time.time() - T0 < BUDGET:
         feed = call("GET", "/api/face-worker/scan?limit=12"); sc["todo"] = feed.get("todo")
-        if not feed.get("rows"): break
+        if not feed.get("rows"): sc["done"] = True; break
         batch = []
         for r in feed["rows"]:
             if time.time() - T0 > BUDGET: break
@@ -147,7 +147,7 @@ def main():
             batch.append({"item_id": r["item_id"], "faces": fl}); sc["photos"] += 1; sc["faces"] += len(fl)
         if batch: call("POST", "/api/face-worker/scanned", {"items": batch})
     print("photo scan", sc)
-    if sc["todo"] and sc["todo"] > sc["photos"]: open(".more", "w").write("1")
+    if not sc["done"] and sc["todo"]: open(".more", "w").write("1")   # ran out of time with photos left: start the next run right away
     tab = []
     for label, tt in (("A", tests), ("H", [t for t in tests if t[3]])):
         for thr in (0.4, 0.5, 0.6):
