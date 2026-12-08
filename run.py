@@ -99,7 +99,7 @@ def main():
     # 3. review rows
     rows = paged("/api/face-worker/work", step=100, cap=MAXROWS); out = []; stat = collections.Counter()
     for r in rows:
-        if time.time() - T0 > BUDGET: break
+        if time.time() - T0 > BUDGET * 0.45: break   # the rest of the run is for the photo scan
         e = embed(r)
         if e is None: stat["no_face"] += 1; continue
         sc = rank(e, people)
@@ -112,13 +112,34 @@ def main():
         d = call("POST", "/api/face-worker/decide", {"rows": out[i:i+100]})
         for k in res: res[k] += d.get(k, 0)
     print("rows", dict(stat), "decisions", res)
+    # 4. photo scan: photos with no face on file. Find faces, match each to the people, send back (the app names a face only above the score and lead,
+    #    otherwise it becomes a Yes/No suggestion, or stays an unnamed box)
+    sc = {"photos": 0, "faces": 0, "todo": None}
+    while time.time() - T0 < BUDGET:
+        feed = call("GET", "/api/face-worker/scan?limit=12"); sc["todo"] = feed.get("todo")
+        if not feed.get("rows"): break
+        batch = []
+        for r in feed["rows"]:
+            if time.time() - T0 > BUDGET: break
+            im = image(r["item_id"]); fl = []
+            if im is not None:
+                H, W = im.shape[:2]
+                found = [f for f in app.get(im) if float(f.det_score) >= 0.6 and min(f.bbox[2] - f.bbox[0], f.bbox[3] - f.bbox[1]) >= 40]
+                for i, f in enumerate(sorted(found, key=lambda f: f.bbox[0])):
+                    rk = rank(f.normed_embedding.astype(np.float32), people) if people else []
+                    fl.append({"idx": i, "bbox": [float(x) for x in f.bbox], "img_w": W, "img_h": H, "quality": float(f.det_score), "v": enc(f.normed_embedding),
+                               "pid": rk[0][1] if rk else None, "score": round(rk[0][0], 4) if rk else 0, "margin": round(rk[0][0] - (rk[1][0] if len(rk) > 1 else 0), 4) if rk else 0})
+            batch.append({"item_id": r["item_id"], "faces": fl}); sc["photos"] += 1; sc["faces"] += len(fl)
+        if batch: call("POST", "/api/face-worker/scanned", {"items": batch})
+    print("photo scan", sc)
+    if sc["todo"] and sc["todo"] > sc["photos"]: open(".more", "w").write("1")
     tab = []
     for label, tt in (("A", tests), ("H", [t for t in tests if t[3]])):
         for thr in (0.4, 0.5, 0.6):
             for mg in (0.05, 0.1):
                 sl = [t for t in tt if t[1] >= thr and t[2] >= mg]
                 tab.append("%s%d.%d/%d:%d/%d=%.3f" % (label, round(thr * 10), round(mg * 100), len(tt), len(sl), len(tt), sum(t[0] for t in sl) / len(sl)) if sl else "%s%d.%d/%d:0" % (label, round(thr * 10), round(mg * 100), len(tt)))
-    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "msg": "refs %d tests %d d%d | " % (sum(len(v) for v in byp.values()), len(tests), res["dry"]) + " ".join(tab)})
+    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "msg": "refs %d tests %d d%d scan %d/%d | " % (sum(len(v) for v in byp.values()), len(tests), res["dry"], sc["photos"], sc["todo"] or 0) + " ".join(tab)})
 
 if __name__ == "__main__":
     try: main()
