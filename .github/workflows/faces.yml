@@ -32,7 +32,7 @@ jobs:
         env:
           FACE_WORKER_TOKEN: ${{ secrets.FACE_WORKER_TOKEN }}
           KJFD_APP_URL: https://app.kjfd.org
-          RUN_SECONDS: ${{ github.event.schedule == '0 2,3 * * 6' && '1200' || '480' }}
+          RUN_SECONDS: ${{ github.event.schedule == '0 2,3 * * 6' && '1200' || '780' }}
           MAX_ROWS: ${{ github.event.schedule == '0 2,3 * * 6' && '3000' || '300' }}
         run: python run.py
   keepalive:

@@ -66,7 +66,7 @@ def main():
     cf = os.path.join(CACHE, "refs.json"); cache = json.load(open(cf)) if os.path.exists(cf) else {}
     refs = paged("/api/face-worker/refs?all=1"); hand = {r["face_id"] for r in refs if r.get("hand")}; byp = collections.defaultdict(list); newvec = []
     for r in refs:
-        if time.time() - T0 > BUDGET * 0.5 and r["face_id"] not in cache: continue
+        if time.time() - T0 > BUDGET * 0.85 and r["face_id"] not in cache: continue
         if r["face_id"] not in cache:
             e = embed(r); cache[r["face_id"]] = enc(e) if e is not None else ""
             if e is not None: newvec.append({"face_id": r["face_id"], "v": enc(e)})
