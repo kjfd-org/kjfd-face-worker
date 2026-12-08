@@ -112,7 +112,13 @@ def main():
         d = call("POST", "/api/face-worker/decide", {"rows": out[i:i+100]})
         for k in res: res[k] += d.get(k, 0)
     print("rows", dict(stat), "decisions", res)
-    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "msg": json.dumps({"stat": stat, "res": res})})
+    tab = []
+    for label, tt in (("A", tests), ("H", [t for t in tests if t[3]])):
+        for thr in (0.4, 0.5, 0.6):
+            for mg in (0.05, 0.1):
+                sl = [t for t in tt if t[1] >= thr and t[2] >= mg]
+                tab.append("%s%d.%d/%d:%d/%d=%.3f" % (label, round(thr * 10), round(mg * 100), len(tt), len(sl), len(tt), sum(t[0] for t in sl) / len(sl)) if sl else "%s%d.%d/%d:0" % (label, round(thr * 10), round(mg * 100), len(tt)))
+    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "msg": "refs %d tests %d d%d | " % (sum(len(v) for v in byp.values()), len(tests), res["dry"]) + " ".join(tab)})
 
 if __name__ == "__main__":
     try: main()
