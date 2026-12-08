@@ -12,6 +12,9 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      actions: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,6 +38,11 @@ jobs:
           RUN_SECONDS: ${{ github.event.schedule == '0 2,3 * * 6' && '1200' || '780' }}
           MAX_ROWS: ${{ github.event.schedule == '0 2,3 * * 6' && '3000' || '300' }}
         run: python run.py
+      - name: More references to make? Start the next run right away
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f .more ]; then gh workflow run faces.yml --repo "$GITHUB_REPOSITORY" --ref main; fi
   keepalive:
     runs-on: ubuntu-latest
     permissions:
