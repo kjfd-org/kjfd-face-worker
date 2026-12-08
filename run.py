@@ -1,0 +1,123 @@
+"""KJFD face worker. Runs on GitHub Actions (see .github/workflows/faces.yml). Code only: no photos or data are stored in this repo.
+Flow: read hand-named faces (the ground truth) and the People "Needs review" rows from the app, make a face fingerprint for each with the
+free InsightFace model, compare, run a self-test on the known faces, send decisions (the app applies them only when an admin has switched
+automatic naming on, logs every one, and can undo them) and a heartbeat. Hand labels are never written by this worker."""
+import os, sys, json, time, urllib.request, urllib.error, io, base64, collections
+import numpy as np, cv2
+from insightface.app import FaceAnalysis
+
+BASE = os.environ.get("KJFD_APP_URL", "https://app.kjfd.org").rstrip("/")
+TOKEN = os.environ["FACE_WORKER_TOKEN"]
+BUDGET = float(os.environ.get("RUN_SECONDS", "600"))   # stop starting new work after this many seconds
+MAXROWS = int(os.environ.get("MAX_ROWS", "300"))
+T0 = time.time()
+CACHE = os.environ.get("CACHE_DIR", ".cache"); os.makedirs(CACHE, exist_ok=True)
+
+def call(method, path, body=None, raw=False):
+    req = urllib.request.Request(BASE + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={"x-kjfd-face": TOKEN, "origin": BASE, "x-kjfd": "1", "content-type": "application/json", "user-agent": "kjfd-face-worker"})
+    for a in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r: d = r.read(); return d if raw else json.loads(d)
+        except urllib.error.HTTPError as e:
+            if e.code in (404,) or a == 2: raise
+        except Exception:
+            if a == 2: raise
+        time.sleep(2 + 3 * a)
+
+def paged(path, key="rows", step=500, cap=100000):
+    out, after = [], ""
+    while len(out) < cap:
+        rows = call("GET", f"{path}{'&' if '?' in path else '?'}after={after}&limit={step}")[key]
+        if not rows: break
+        out += rows; after = rows[-1].get("face_id") or rows[-1].get("rid")
+    return out
+
+app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"]); app.prepare(ctx_id=-1, det_size=(640, 640))
+imgs = {}
+def image(item):
+    if item not in imgs:
+        if len(imgs) > 40: imgs.clear()
+        try: imgs[item] = cv2.imdecode(np.frombuffer(call("GET", f"/api/face-worker/img/{item}", raw=True), np.uint8), cv2.IMREAD_COLOR)
+        except Exception: imgs[item] = None
+    return imgs[item]
+def iou(a, b):
+    x1, y1, x2, y2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    i = max(0, x2 - x1) * max(0, y2 - y1); u = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - i
+    return i / u if u > 0 else 0
+def embed(row):
+    """fingerprint of the face at row's box; None if no detected face lines up with it"""
+    try: bb = json.loads(row["bbox"]) if isinstance(row["bbox"], str) else row["bbox"]
+    except Exception: return None
+    im = image(row["item_id"])
+    if im is None or not bb or not row.get("img_w"): return None
+    H, W = im.shape[:2]; sx, sy = W / float(row["img_w"]), H / float(row["img_h"])
+    box = [bb[0]*sx, bb[1]*sy, bb[2]*sx, bb[3]*sy]
+    best = max(app.get(im), key=lambda f: iou(f.bbox, box), default=None)
+    if best is None or iou(best.bbox, box) < 0.3: return None
+    e = best.normed_embedding.astype(np.float32); return e
+
+def enc(e): return base64.b64encode(e.astype(np.float16).tobytes()).decode()
+def dec(s): return np.frombuffer(base64.b64decode(s), np.float16).astype(np.float32)
+
+def main():
+    cfg = call("GET", "/api/face-worker/cfg")
+    # 1. reference fingerprints from hand-named faces (cached between runs)
+    cf = os.path.join(CACHE, "refs.json"); cache = json.load(open(cf)) if os.path.exists(cf) else {}
+    refs = paged("/api/face-worker/refs"); byp = collections.defaultdict(list); newvec = []
+    for r in refs:
+        if time.time() - T0 > BUDGET * 0.5 and r["face_id"] not in cache: continue
+        if r["face_id"] not in cache:
+            e = embed(r); cache[r["face_id"]] = enc(e) if e is not None else ""
+            if e is not None: newvec.append({"face_id": r["face_id"], "v": enc(e)})
+        if cache[r["face_id"]]: byp[r["pid"]].append((r["face_id"], dec(cache[r["face_id"]])))
+    json.dump(cache, open(cf, "w"))
+    for i in range(0, len(newvec), 100): call("POST", "/api/face-worker/vec", {"rows": newvec[i:i+100]})
+    people = {p: v for p, v in byp.items() if len(v) >= 2}
+    print(f"refs: {sum(len(v) for v in byp.values())} faces, {len(people)} people with 2+")
+
+    def rank(e, pool):
+        sc = []
+        for p, v in pool.items():
+            s = sorted((float(e @ x) for _, x in v), reverse=True)[:3]; sc.append((sum(s) / len(s), p))
+        sc.sort(reverse=True); return sc
+    # 2. self-test: hide every 5th known face of people with 5+, rank it against the rest
+    rng = np.random.RandomState(1); tests = []
+    for p, v in people.items():
+        if len(v) < 5: continue
+        hold = set(range(0, len(v), 5)); pool = {q: ([f for i, f in enumerate(w) if not (q == p and i in hold)]) for q, w in people.items()}
+        for i in hold:
+            sc = rank(v[i][1], pool); tests.append((sc[0][1] == p, sc[0][0], sc[0][0] - (sc[1][0] if len(sc) > 1 else 0)))
+    print(f"self-test faces: {len(tests)}")
+    sweep = []
+    for thr in (0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7):
+        for mg in (0.05, 0.1, 0.15):
+            sel = [t for t in tests if t[1] >= thr and t[2] >= mg]
+            if sel: sweep.append((thr, mg, len(sel), sum(t[0] for t in sel) / len(sel), len(sel) / len(tests)))
+    for s in sweep: print("thr %.2f margin %.2f  decided %d (%.0f%% of faces)  correct %.3f" % (s[0], s[1], s[2], 100*s[4], s[3]))
+    sel = [t for t in tests if t[1] >= cfg["thr"] and t[2] >= cfg["margin"]]
+    acc = (sum(t[0] for t in sel) / len(sel)) if len(sel) >= 50 else None
+    # 3. review rows
+    rows = paged("/api/face-worker/work", step=100, cap=MAXROWS); out = []; stat = collections.Counter()
+    for r in rows:
+        if time.time() - T0 > BUDGET: break
+        e = embed(r)
+        if e is None: stat["no_face"] += 1; continue
+        sc = rank(e, people)
+        if not sc: continue
+        best, margin = sc[0], sc[0][0] - (sc[1][0] if len(sc) > 1 else 0)
+        out.append({"rid": r["rid"], "action": "yes" if best[1] == r["pid"] else "move", "to_pid": best[1], "score": round(best[0], 4), "margin": round(margin, 4)})
+        stat["scored"] += 1
+    res = {"applied": 0, "dry": 0, "skipped": 0}
+    for i in range(0, len(out), 100):
+        d = call("POST", "/api/face-worker/decide", {"rows": out[i:i+100]})
+        for k in res: res[k] += d.get(k, 0)
+    print("rows", dict(stat), "decisions", res)
+    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "msg": json.dumps({"stat": stat, "res": res})})
+
+if __name__ == "__main__":
+    try: main()
+    except Exception as ex:
+        try: call("POST", "/api/face-worker/heartbeat", {"ok": False, "msg": f"{type(ex).__name__}: {ex}"[:280]})
+        except Exception: pass
+        raise
