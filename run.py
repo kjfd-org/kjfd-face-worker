@@ -33,7 +33,7 @@ def paged(path, key="rows", step=500, cap=100000):
         out += rows; after = rows[-1].get("face_id") or rows[-1].get("rid")
     return out
 
-app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"]); app.prepare(ctx_id=-1, det_size=(640, 640))
+app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"]); app.prepare(ctx_id=-1, det_size=(1280, 1280))
 imgs = {}
 def image(item):
     if item not in imgs:
@@ -54,7 +54,7 @@ def embed(row):
     H, W = im.shape[:2]; sx, sy = W / float(row["img_w"]), H / float(row["img_h"])
     box = [bb[0]*sx, bb[1]*sy, bb[2]*sx, bb[3]*sy]
     best = max(app.get(im), key=lambda f: iou(f.bbox, box), default=None)
-    if best is None or iou(best.bbox, box) < 0.3: return None
+    if best is None or iou(best.bbox, box) < 0.25: return None
     e = best.normed_embedding.astype(np.float32); return e
 
 def enc(e): return base64.b64encode(e.astype(np.float16).tobytes()).decode()
@@ -64,7 +64,7 @@ def main():
     cfg = call("GET", "/api/face-worker/cfg")
     # 1. reference fingerprints from hand-named faces (cached between runs)
     cf = os.path.join(CACHE, "refs.json"); cache = json.load(open(cf)) if os.path.exists(cf) else {}
-    refs = paged("/api/face-worker/refs"); byp = collections.defaultdict(list); newvec = []
+    refs = paged("/api/face-worker/refs?all=1"); hand = {r["face_id"] for r in refs if r.get("hand")}; byp = collections.defaultdict(list); newvec = []
     for r in refs:
         if time.time() - T0 > BUDGET * 0.5 and r["face_id"] not in cache: continue
         if r["face_id"] not in cache:
@@ -81,20 +81,19 @@ def main():
         for p, v in pool.items():
             s = sorted((float(e @ x) for _, x in v), reverse=True)[:3]; sc.append((sum(s) / len(s), p))
         sc.sort(reverse=True); return sc
-    # 2. self-test: hide every 5th known face of people with 5+, rank it against the rest
-    rng = np.random.RandomState(1); tests = []
+    # 2. self-test: hide every 5th known face of people with 5+, rank it against the rest. t = (right, score, margin, is_hand)
+    tests = []
     for p, v in people.items():
         if len(v) < 5: continue
         hold = set(range(0, len(v), 5)); pool = {q: ([f for i, f in enumerate(w) if not (q == p and i in hold)]) for q, w in people.items()}
         for i in hold:
-            sc = rank(v[i][1], pool); tests.append((sc[0][1] == p, sc[0][0], sc[0][0] - (sc[1][0] if len(sc) > 1 else 0)))
-    print(f"self-test faces: {len(tests)}")
-    sweep = []
-    for thr in (0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7):
-        for mg in (0.05, 0.1, 0.15):
-            sel = [t for t in tests if t[1] >= thr and t[2] >= mg]
-            if sel: sweep.append((thr, mg, len(sel), sum(t[0] for t in sel) / len(sel), len(sel) / len(tests)))
-    for s in sweep: print("thr %.2f margin %.2f  decided %d (%.0f%% of faces)  correct %.3f" % (s[0], s[1], s[2], 100*s[4], s[3]))
+            sc = rank(v[i][1], pool); tests.append((sc[0][1] == p, sc[0][0], sc[0][0] - (sc[1][0] if len(sc) > 1 else 0), v[i][0] in hand))
+    print(f"self-test faces: {len(tests)} ({sum(t[3] for t in tests)} hand-labelled)")
+    for label, tt in (("ALL known", tests), ("HAND-labelled only", [t for t in tests if t[3]])):
+        for thr in (0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65):
+            for mg in (0.05, 0.1, 0.15):
+                sl = [t for t in tt if t[1] >= thr and t[2] >= mg]
+                if sl: print("%s thr %.2f margin %.2f  decided %d (%.0f%% of %d)  correct %.3f" % (label, thr, mg, len(sl), 100*len(sl)/len(tt), len(tt), sum(t[0] for t in sl)/len(sl)))
     sel = [t for t in tests if t[1] >= cfg["thr"] and t[2] >= cfg["margin"]]
     acc = (sum(t[0] for t in sel) / len(sel)) if len(sel) >= 50 else None
     # 3. review rows
