@@ -16,14 +16,16 @@ CACHE = os.environ.get("CACHE_DIR", ".cache"); os.makedirs(CACHE, exist_ok=True)
 def call(method, path, body=None, raw=False):
     req = urllib.request.Request(BASE + path, method=method, data=json.dumps(body).encode() if body is not None else None,
         headers={"x-kjfd-face": TOKEN, "origin": BASE, "x-kjfd": "1", "content-type": "application/json", "user-agent": "kjfd-face-worker"})
-    for a in range(3):
+    a = 0
+    while True:
         try:
             with urllib.request.urlopen(req, timeout=60) as r: d = r.read(); return d if raw else json.loads(d)
         except urllib.error.HTTPError as e:
-            if e.code in (404,) or a == 2: raise
+            if e.code == 429 and a < 12: a += 1; time.sleep(20); continue   # the app allows 1,500 requests a minute per address: wait it out instead of failing the run
+            if e.code in (404,) or a >= 2: raise
         except Exception:
-            if a == 2: raise
-        time.sleep(2 + 3 * a)
+            if a >= 2: raise
+        time.sleep(2 + 3 * a); a += 1
 
 def paged(path, key="rows", step=500, cap=100000):
     out, after = [], ""
