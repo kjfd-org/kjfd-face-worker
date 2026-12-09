@@ -33,7 +33,7 @@ def paged(path, key="rows", step=500, cap=100000):
     while len(out) < cap:
         rows = call("GET", f"{path}{'&' if '?' in path else '?'}after={after}&limit={step}")[key]
         if not rows: break
-        out += rows; after = rows[-1].get("face_id") or rows[-1].get("rid")
+        out += rows; after = rows[-1].get("rid") or rows[-1].get("face_id")   # /work pages by rid (was face_id: the cursor never advanced, so the list repeated up to the cap and missed rows)
     return out
 
 app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"]); app.prepare(ctx_id=-1, det_size=(1280, 1280))
