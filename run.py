@@ -9,7 +9,8 @@ from insightface.app import FaceAnalysis
 BASE = os.environ.get("KJFD_APP_URL", "https://app.kjfd.org").rstrip("/")
 TOKEN = os.environ["FACE_WORKER_TOKEN"]
 BUDGET = float(os.environ.get("RUN_SECONDS", "600"))   # stop starting new work after this many seconds
-MAXROWS = int(os.environ.get("MAX_ROWS", "300"))
+MAXROWS = max(3000, int(os.environ.get("MAX_ROWS", "300")))
+RESCORE_ALL = True   # Dec 9: after loosening, review rows get most of the run (the photo scan is finished)
 T0 = time.time()
 CACHE = os.environ.get("CACHE_DIR", ".cache"); os.makedirs(CACHE, exist_ok=True)
 
@@ -108,13 +109,15 @@ def main():
     sel = [t for t in tests if t[1] >= cfg["thr"] and t[2] >= cfg["margin"]]
     acc = (sum(t[0] for t in sel) / len(sel)) if len(sel) >= 50 else None
     # 3. review rows
-    sf = os.path.join(CACHE, "seen.json"); seen = set(json.load(open(sf))) if os.path.exists(sf) else set()
+    # the skip list belongs to the bar it was made at (lowering the bar must rescore)
+    sf = os.path.join(CACHE, "seen_%s_%s.json" % (cfg["thr"], cfg["margin"])); seen = set(json.load(open(sf))) if os.path.exists(sf) else set()
     allrows = paged("/api/face-worker/work", step=300, cap=50000)
-    rows = sorted([r for r in allrows if r["rid"] not in seen], key=lambda r: (r.get("item_id") or "", r["rid"]))[:MAXROWS]   # rows scored before (not decided) are skipped, so each run reaches new ones
+    cands = sorted([r for r in allrows if r["rid"] not in seen], key=lambda r: (r.get("item_id") or "", r["rid"])); rows = cands[:MAXROWS]; cut = False   # rows scored before (not decided) are skipped, so each run reaches new ones
     print(f"review rows: {len(allrows)} waiting, {len(allrows) - len(rows)} skipped or beyond this run")
     out = []; stat = collections.Counter()
     for r in rows:
-        if time.time() - T0 > BUDGET * 0.45: break   # the rest of the run is for the photo scan
+        if time.time() - T0 > BUDGET * 0.45 and not RESCORE_ALL: cut = True; break   # the rest of the run is for the photo scan
+        if time.time() - T0 > BUDGET * 0.85: cut = True; break
         e = embed(r)
         if e is None: stat["no_face"] += 1; seen.add(r["rid"]); continue
         sc = rank(e, people)
@@ -124,6 +127,7 @@ def main():
         out.append({"rid": r["rid"], "action": "yes" if best[1] == r["pid"] else "move", "to_pid": best[1], "score": round(best[0], 4), "margin": round(margin, 4)})
         stat["scored"] += 1
     json.dump(sorted(seen), open(sf, "w"))
+    if cut or len(cands) > MAXROWS: open(".more", "w").write("1")   # review rows left for this bar: start the next run right away
     res = {"applied": 0, "dry": 0, "skipped": 0}
     for i in range(0, len(out), 100):
         d = call("POST", "/api/face-worker/decide", {"rows": out[i:i+100]})
