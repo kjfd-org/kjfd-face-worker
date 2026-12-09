@@ -154,13 +154,12 @@ def main():
         if batch: call("POST", "/api/face-worker/scanned", {"items": batch})
     print("photo scan", sc)
     if not sc["done"] and sc["todo"]: open(".more", "w").write("1")   # ran out of time with photos left: start the next run right away
-    tab = []
-    for label, tt in (("A", tests), ("H", [t for t in tests if t[3]])):
-        for thr in (0.4, 0.5, 0.6):
-            for mg in (0.05, 0.1):
-                sl = [t for t in tt if t[1] >= thr and t[2] >= mg]
-                tab.append("%s%d.%d/%d:%d/%d=%.3f" % (label, round(thr * 10), round(mg * 100), len(tt), len(sl), len(tt), sum(t[0] for t in sl) / len(sl)) if sl else "%s%d.%d/%d:0" % (label, round(thr * 10), round(mg * 100), len(tt)))
-    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "thr": cfg["thr"], "margin": cfg["margin"], "msg": "rows %s waiting %d | refs %d tests %d d%d scan %d/%d dl %.1fs det %.1fs/%d | " % (dict(stat), len(allrows), sum(len(v) for v in byp.values()), len(tests), res["dry"], sc["photos"], sc["todo"] or 0, TM["dl"], TM["det"], TM["n"]) + " ".join(tab)})
+    tab = []   # A thr.lead = accuracy% (decided of all known); short so the whole table fits the heartbeat
+    for thr in (0.3, 0.35, 0.4, 0.5):
+        for mg in (0.05, 0.1):
+            sl = [t for t in tests if t[1] >= thr and t[2] >= mg]
+            tab.append("%d_%d=%s(%d)" % (round(thr * 100), round(mg * 100), "%.3f" % (sum(t[0] for t in sl) / len(sl)) if sl else "-", len(sl)))
+    call("POST", "/api/face-worker/heartbeat", {"ok": True, "n": len(out), "acc": acc, "ntest": len(sel), "thr": cfg["thr"], "margin": cfg["margin"], "msg": "TAB of %d: " % len(tests) + " ".join(tab) + " | rows %s waiting %d d%d scan %d/%d" % (dict(stat), len(allrows), res["dry"], sc["photos"], sc["todo"] or 0)})
 
 if __name__ == "__main__":
     try: main()
